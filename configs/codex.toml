@@ -1,0 +1,6 @@
+# Add to ~/.codex/config.toml
+[mcp_servers.pc-control]
+command = "pc-control"
+args = ["mcp"]
+# Optional safety & audit env vars:
+# env = { PC_CONTROL_DENY_APPS = "keepassxc,bitwarden,1password", PC_CONTROL_AUDIT_LOG = "~/.local/share/pc-control/audit.jsonl" }

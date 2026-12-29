@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "pc-control": {
+      "command": "pc-control",
+      "args": ["mcp"],
+      "env": {
+        "PC_CONTROL_DENY_APPS": "keepassxc,bitwarden,1password"
+      }
+    }
+  }
+}
