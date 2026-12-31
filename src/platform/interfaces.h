@@ -131,6 +131,7 @@ public:
     virtual std::string renderState() const = 0;
     virtual std::string renderChanges() const = 0;
     virtual std::string diagnose() = 0;
+    virtual void pumpEvents() {}
 };
 
 // ── 4. Input & Clipboard Driver Adapter ───────────────────────────────

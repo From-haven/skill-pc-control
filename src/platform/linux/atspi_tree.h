@@ -26,13 +26,17 @@ public:
     std::string renderState() const override;
     std::string renderChanges() const override;
     std::string diagnose() override;
+    void pumpEvents() override;
 
     // Helpers for LinuxWindowManager hybrid mode (GNOME Wayland native apps)
     std::vector<WindowInfo> listAtspiWindows();
     ActionResult focusAtspiWindow(const WindowInfo& win);
 
 private:
+    bool ensureInit();
+
     IWindowManager* wm_ = nullptr;
+    bool initialized_ = false;
     bool available_ = false;
     UiSnapshot last_;
 

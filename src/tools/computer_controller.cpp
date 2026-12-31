@@ -961,9 +961,16 @@ ToolOutput ComputerController::dispatchTool(const std::string& name, const json&
     return {false, "Unknown tool: " + name, std::nullopt, ""};
 }
 
+void ComputerController::pumpEvents() {
+    if (plat_.a11y) {
+        plat_.a11y->pumpEvents();
+    }
+}
+
 ToolOutput ComputerController::callTool(const std::string& name, const json& args) {
     auto t0 = std::chrono::steady_clock::now();
     ToolOutput out = dispatchTool(name, args);
+    pumpEvents();
 
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();

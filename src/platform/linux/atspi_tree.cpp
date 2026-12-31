@@ -2,6 +2,7 @@
 #include "platform/linux/linux_exec.h"
 
 #include <atspi/atspi.h>
+#include <dbus/dbus.h>
 #include <glib.h>
 
 #include <algorithm>
@@ -345,16 +346,57 @@ GObjPtr<AtspiAccessible> locateNodeInFrame(AtspiAccessible* frame, const UiEleme
 } // namespace
 
 LinuxAtspiTree::LinuxAtspiTree(IWindowManager* wm) : wm_(wm) {
+    // IMPORTANT: Do NOT call atspi_init() eagerly in the constructor!
+    // Opening an AT-SPI D-Bus connection while idle causes at-spi-bus-launcher's
+    // dbus-daemon to queue UI accessibility signals for this process even when no
+    // GUI tool is ever invoked. We initialize lazily in ensureInit() and actively
+    // pump/drain D-Bus + GLib events in pumpEvents().
+}
+
+LinuxAtspiTree::~LinuxAtspiTree() {
+    if (initialized_) {
+        pumpEvents();
+    }
+}
+
+bool LinuxAtspiTree::ensureInit() {
+    if (initialized_) return available_;
+    initialized_ = true;
     int rc = atspi_init();
     if (rc == 0 || rc == 1) {
         available_ = true;
         // Prevent any hung 3rd-party app from stalling AT-SPI queries
         atspi_set_timeout(400, 1500);
+        // Disable client-side event caching so apps don't flood our D-Bus queue
+        GObjPtr<AtspiAccessible> desktop(atspi_get_desktop(0));
+        if (desktop) {
+            atspi_accessible_set_cache_mask(desktop.get(), ATSPI_CACHE_NONE);
+        }
+        pumpEvents();
     }
+    return available_;
 }
 
-LinuxAtspiTree::~LinuxAtspiTree() {
-    // Do not call atspi_exit() aggressively if other GLib resources exist; process exit cleans up.
+void LinuxAtspiTree::pumpEvents() {
+    if (!initialized_ || !available_) return;
+
+    // 1. Drain GLib's default main context (processes libatspi callbacks)
+    int glib_iters = 0;
+    while (glib_iters < 256 && g_main_context_iteration(nullptr, FALSE)) {
+        ++glib_iters;
+    }
+
+    // 2. Directly read & dispatch any queued incoming messages on the AT-SPI D-Bus
+    //    connection so dbus-daemon's per-client queue stays at 0 bytes permanently.
+    DBusConnection* bus = atspi_get_a11y_bus();
+    if (bus && dbus_connection_get_is_connected(bus)) {
+        dbus_connection_read_write(bus, 0);
+        int dispatches = 0;
+        while (dispatches < 512 &&
+               dbus_connection_dispatch(bus) == DBUS_DISPATCH_DATA_REMAINS) {
+            ++dispatches;
+        }
+    }
 }
 
 std::string LinuxAtspiTree::stableKey(const std::string& role, const std::string& name,
@@ -371,7 +413,8 @@ std::string LinuxAtspiTree::stableKey(const std::string& role, const std::string
 
 std::vector<WindowInfo> LinuxAtspiTree::listAtspiWindows() {
     std::vector<WindowInfo> out;
-    if (!available_) return out;
+    if (!ensureInit()) return out;
+    pumpEvents();
 
     GObjPtr<AtspiAccessible> desktop(atspi_get_desktop(0));
     if (!desktop) return out;
@@ -419,7 +462,8 @@ std::vector<WindowInfo> LinuxAtspiTree::listAtspiWindows() {
 }
 
 ActionResult LinuxAtspiTree::focusAtspiWindow(const WindowInfo& win) {
-    if (!available_) return {false, "", "AT-SPI not available"};
+    if (!ensureInit()) return {false, "", "AT-SPI not available"};
+    pumpEvents();
     WindowInfo resolved;
     auto frame = findAtspiFrame(win, win.app_class, resolved);
     if (!frame) return {false, "", "AT-SPI frame not found for " + win.app_class};
@@ -444,11 +488,12 @@ UiSnapshot LinuxAtspiTree::refresh(const std::string& window_match) {
     }
 
     last_ = UiSnapshot{};
-    if (!available_) {
+    if (!ensureInit()) {
         last_.error = "AT-SPI not initialized. Ensure at-spi2-core is running and "
                       "gsettings set org.gnome.desktop.interface toolkit-accessibility true.";
         return last_;
     }
+    pumpEvents();
 
     std::optional<WindowInfo> target_win;
     if (wm_) {
@@ -651,7 +696,8 @@ std::optional<std::string> LinuxAtspiTree::readText(const std::string& window_ma
 }
 
 bool LinuxAtspiTree::grabFocus(const UiElement& el, const std::string& window_match) {
-    if (!available_) return false;
+    if (!ensureInit()) return false;
+    pumpEvents();
     std::optional<WindowInfo> target_win;
     if (wm_) target_win = window_match.empty() ? wm_->activeWindow() : wm_->findWindow(window_match);
     WindowInfo resolved;
@@ -669,7 +715,8 @@ bool LinuxAtspiTree::grabFocus(const UiElement& el, const std::string& window_ma
 }
 
 ActionResult LinuxAtspiTree::clickElement(const UiElement& el, const std::string& window_match) {
-    if (!available_) return {false, "", "AT-SPI not available"};
+    if (!ensureInit()) return {false, "", "AT-SPI not available"};
+    pumpEvents();
     std::optional<WindowInfo> target_win;
     if (wm_) target_win = window_match.empty() ? wm_->activeWindow() : wm_->findWindow(window_match);
     WindowInfo resolved;
@@ -706,7 +753,8 @@ ActionResult LinuxAtspiTree::clickElement(const UiElement& el, const std::string
 
 ActionResult LinuxAtspiTree::setText(const UiElement& el, const std::string& text,
                                      bool clear, const std::string& window_match) {
-    if (!available_) return {false, "", "AT-SPI not available"};
+    if (!ensureInit()) return {false, "", "AT-SPI not available"};
+    pumpEvents();
     std::optional<WindowInfo> target_win;
     if (wm_) target_win = window_match.empty() ? wm_->activeWindow() : wm_->findWindow(window_match);
     WindowInfo resolved;
@@ -830,9 +878,10 @@ std::string LinuxAtspiTree::renderChanges() const {
 }
 
 std::string LinuxAtspiTree::diagnose() {
-    if (!available_) return "AT-SPI init failed (install at-spi2-core and enable toolkit-accessibility).";
+    if (!ensureInit()) return "AT-SPI init failed (install at-spi2-core and enable toolkit-accessibility).";
     auto wins = listAtspiWindows();
-    return "AT-SPI active (libatspi-2 native, warm in-process), visible frames=" + std::to_string(wins.size());
+    pumpEvents();
+    return "AT-SPI active (libatspi-2 native, lazy-init + drained D-Bus queue), visible frames=" + std::to_string(wins.size());
 }
 
 } // namespace pc::linux_os

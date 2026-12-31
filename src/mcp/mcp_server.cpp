@@ -3,6 +3,13 @@
 #include <iostream>
 #include <string>
 
+#ifndef _WIN32
+#include <array>
+#include <cerrno>
+#include <poll.h>
+#include <unistd.h>
+#endif
+
 using json = nlohmann::json;
 
 namespace pc {
@@ -112,12 +119,10 @@ void McpServer::handleMessage(const json& req) {
 
 int McpServer::runStdio() {
     std::ios::sync_with_stdio(false);
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) continue;
-        // Trim CR if present
+
+    auto processLine = [&](std::string& line) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
+        if (line.empty()) return;
         try {
             json req = json::parse(line);
             handleMessage(req);
@@ -128,7 +133,54 @@ int McpServer::runStdio() {
                 {"error", {{"code", -32700}, {"message", std::string("Parse error: ") + e.what()}}}
             });
         }
+        ctrl_.pumpEvents();
+    };
+
+#ifndef _WIN32
+    // Use poll() with a 100ms timeout so that while waiting on stdin we continuously
+    // drain AT-SPI / GLib / D-Bus events on the same thread (zero thread races, zero
+    // dbus-daemon queue bloat / RAM leak).
+    std::string pending;
+    std::array<char, 8192> buf{};
+
+    while (true) {
+        struct pollfd pfd{};
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+
+        int rc = poll(&pfd, 1, 100);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) {
+            ctrl_.pumpEvents();
+            continue;
+        }
+
+        if (pfd.revents & (POLLIN | POLLHUP)) {
+            ssize_t n = read(STDIN_FILENO, buf.data(), buf.size());
+            if (n <= 0) {
+                if (!pending.empty()) processLine(pending);
+                break; // EOF or error
+            }
+            pending.append(buf.data(), static_cast<size_t>(n));
+            size_t pos = 0;
+            while ((pos = pending.find('\n')) != std::string::npos) {
+                std::string line = pending.substr(0, pos);
+                pending.erase(0, pos + 1);
+                processLine(line);
+            }
+        } else if (pfd.revents & (POLLERR | POLLNVAL)) {
+            break;
+        }
     }
+#else
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        processLine(line);
+    }
+#endif
     return 0;
 }
 

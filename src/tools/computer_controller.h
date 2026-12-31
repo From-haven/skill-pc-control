@@ -27,6 +27,9 @@ public:
     // Dispatch a tool call by name with JSON arguments (applies SafetyPolicy + AuditLogger)
     ToolOutput callTool(const std::string& name, const nlohmann::json& args);
 
+    // Drain any pending OS accessibility/IPC events so queues never build up while idle
+    void pumpEvents();
+
 private:
     PlatformBundle plat_;
     SafetyPolicy safety_;

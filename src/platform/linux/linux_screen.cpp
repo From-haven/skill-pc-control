@@ -79,6 +79,21 @@ std::string makeTempPngPath() {
     return "/tmp/" + randomToken() + ".png";
 }
 
+class DBusPrivateConnGuard {
+public:
+    explicit DBusPrivateConnGuard(DBusConnection* conn) : conn_(conn) {}
+    ~DBusPrivateConnGuard() {
+        if (conn_) {
+            dbus_connection_close(conn_);
+            dbus_connection_unref(conn_);
+        }
+    }
+    DBusPrivateConnGuard(const DBusPrivateConnGuard&) = delete;
+    DBusPrivateConnGuard& operator=(const DBusPrivateConnGuard&) = delete;
+private:
+    DBusConnection* conn_;
+};
+
 class DBusMatchGuard {
 public:
     DBusMatchGuard(DBusConnection* conn, std::string rule)
@@ -125,12 +140,16 @@ bool LinuxScreenCapture::captureViaPortal(std::string& file_path_out, std::strin
     DBusError err;
     dbus_error_init(&err);
 
-    DBusConnection* conn = dbus_bus_get(DBUS_BUS_SESSION, &err);
+    // Use a private session bus connection that is explicitly closed on return,
+    // so long-lived `pc-control mcp` never leaves an idle unpumped D-Bus socket.
+    DBusConnection* conn = dbus_bus_get_private(DBUS_BUS_SESSION, &err);
     if (dbus_error_is_set(&err) || !conn) {
         err_out = dbus_error_is_set(&err) ? err.message : "Failed to connect session D-Bus";
         if (dbus_error_is_set(&err)) dbus_error_free(&err);
         return false;
     }
+    dbus_connection_set_exit_on_disconnect(conn, FALSE);
+    DBusPrivateConnGuard conn_guard(conn);
 
     const char* unique_name = dbus_bus_get_unique_name(conn);
     std::string sender = unique_name ? unique_name + 1 : "";
